@@ -346,3 +346,79 @@ fn switch_reason_counts_reads_while_evaluation_waits_for_a_fill() {
     assert_eq!(s.cache().policy().kind(), PolicyKind::Gdsf);
     assert!(s.adaptive().unwrap().last_reason().contains("over 3 reads"));
 }
+
+#[test]
+fn pending_fills_charge_the_window_where_their_cost_becomes_known() {
+    let now = Instant::now();
+    let ttl = Duration::from_secs(60);
+    let fill = |s: &mut ServerState<AdaptivePolicy>, key: &'static str, cost| {
+        s.set(
+            Bytes::from(key),
+            Bytes::from(key),
+            CostInput {
+                explicit_micro_usd: Some(cost),
+                ..Default::default()
+            },
+            Some(ttl),
+            now,
+        )
+        .unwrap();
+    };
+    let check = |s: &ServerState<AdaptivePolicy>, last, current, pending| {
+        let a = s.adaptive().unwrap();
+        assert_eq!(a.window_ops(), 0);
+        assert_eq!(a.pending_count(), pending);
+        assert_eq!(a.last_window_costs(), [last; 3]);
+        assert_eq!(a.last_production_window_cost(), last);
+        assert_eq!(a.window_costs(), [current; 3]);
+        assert_eq!(a.production_window_cost(), current);
+    };
+
+    let keys = [("a", 17_u64), ("b", 53_u64)];
+    for [(first, first_cost), (second, second_cost)] in [keys, [keys[1], keys[0]]] {
+        for both_late in [false, true] {
+            let mut s = state(2, 0, 300);
+            assert_eq!(s.get(b"a", now).unwrap(), None);
+            assert_eq!(s.get(b"b", now).unwrap(), None);
+            let a = s.adaptive().unwrap();
+            assert_eq!(a.window_ops(), 2);
+            assert_eq!(a.pending_count(), 2);
+            assert_eq!(a.window_costs(), [0; 3]);
+            assert_eq!(a.production_window_cost(), 0);
+
+            // An unrelated write can close the window before either fill.
+            // Otherwise the first fill is charged just before evaluation.
+            if both_late {
+                fill(&mut s, "other", 99);
+                check(&s, 0, 0, 2);
+            }
+            let last = if both_late { 0 } else { u128::from(first_cost) };
+            let current = u128::from(first_cost) - last;
+            fill(&mut s, first, first_cost);
+            check(&s, last, current, 1);
+            fill(&mut s, second, second_cost);
+            let current = current + u128::from(second_cost);
+            check(&s, last, current, 0);
+            assert_eq!(s.stats().production_cost_micro_usd, 70);
+
+            // Resetting stats keeps both adaptive windows and the resident entries.
+            let bytes = s.cache().bytes_used();
+            s.reset_stats();
+            assert_eq!(s.stats().production_cost_micro_usd, 0);
+            check(&s, last, current, 0);
+            assert_eq!(s.cache().bytes_used(), bytes);
+            for (key, cost) in keys {
+                let entry = s.cache().peek(key.as_bytes()).unwrap();
+                assert_eq!(entry.value, key);
+                assert_eq!(entry.cost.micro_usd, cost);
+                assert_eq!(entry.expires_at, Some(now + ttl));
+            }
+
+            // Two hits seal the new window without charging either fill again.
+            for (key, _) in keys {
+                assert_eq!(s.get(key.as_bytes(), now).unwrap(), Some(Bytes::from(key)));
+            }
+            check(&s, current, 0, 0);
+        }
+    }
+}
