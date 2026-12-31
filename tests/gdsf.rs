@@ -1,7 +1,8 @@
 use bytes::Bytes;
 use eia::economics::Cost;
 use eia::engine::{
-    Cache, CacheConfig, GdsfPolicy, PRIORITY_SCALE, PutOptions, entry_size, gdsf_priority,
+    Cache, CacheConfig, Entry, EvictionPolicy, GdsfPolicy, PRIORITY_SCALE, PutOptions, entry_size,
+    gdsf_priority,
 };
 use std::time::Instant;
 
@@ -28,6 +29,23 @@ fn put(c: &mut Cache<GdsfPolicy>, k: &str, v: &str, cost: u64) -> Vec<eia::engin
         },
     )
     .unwrap()
+}
+
+fn entry(key: &str, cost: u64, seq_id: u128) -> Entry {
+    let key = b(key);
+    let value = b("x");
+    Entry {
+        accounted_size_bytes: entry_size(&key, &value),
+        key,
+        value,
+        cost: Cost { micro_usd: cost },
+        class: None,
+        supplied_ms: None,
+        observed_fill_ms: None,
+        expires_at: None,
+        access_count: 1,
+        seq_id,
+    }
 }
 
 #[test]
@@ -101,6 +119,30 @@ fn zero_cost_and_aging() {
     assert_eq!(put(&mut c, "late_zero", "x", 0)[0].key, b("new"));
     assert_eq!(c.policy().inflation_l(), next_l);
     assert_eq!(c.policy().priority(b"late_zero"), Some(next_l));
+}
+
+#[test]
+fn clear_resets_inflation_before_the_next_insert() {
+    let mut policy = GdsfPolicy::new();
+    let first = entry("priced", 10, 0);
+    policy.upsert(&first);
+    assert_eq!(policy.evict(), Some(first.key));
+    assert!(policy.inflation_l() > 0);
+
+    policy.clear();
+
+    assert_eq!(policy.inflation_l(), 0);
+    let fresh = entry("fresh", 10, 1);
+    policy.upsert(&fresh);
+    assert_eq!(
+        policy.priority(b"fresh"),
+        Some(gdsf_priority(
+            0,
+            fresh.access_count,
+            fresh.cost.micro_usd,
+            fresh.accounted_size_bytes
+        )),
+    );
 }
 
 #[test]
