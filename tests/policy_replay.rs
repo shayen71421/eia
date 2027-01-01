@@ -213,3 +213,166 @@ fn positive_expire_applies_to_simulator_only_keys() {
     write(&mut adaptive, b'a', 1, 100, later);
     assert_eq!(adaptive.adaptive().unwrap().window_costs(), [100; 3]);
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TraceOp {
+    ReadFill,
+    Write,
+    Delete,
+    Expire,
+}
+
+fn replay_short_trace(trace: &[(TraceOp, u8)], max_entries: usize, key_costs: [u64; 2]) {
+    // One window covers every read in the trace; writes and removals do not
+    // count as reads. Positive expiry crosses its deadline in two logical ticks.
+    let window = trace
+        .iter()
+        .filter(|(op, _)| *op == TraceOp::ReadFill)
+        .count()
+        .max(1) as u64;
+    let mut cfg = config(window);
+    cfg.cache.max_entries = max_entries;
+    let mut adaptive = state(cfg, AdaptivePolicy::new());
+    let mut references = PolicyKind::ALL.map(|kind| Cache::new(cfg.cache, kind.new_policy()));
+    let mut costs = [0u128; 3];
+    let mut hits = [0u64; 3];
+    let mut reads = 0;
+    let start = Instant::now();
+    for (step, &(op, key)) in trace.iter().enumerate() {
+        let now = start + Duration::from_secs(step as u64);
+        let cost = key_costs[(key - b'a') as usize];
+        let deadline = now + Duration::from_secs(2);
+        let outcome = match op {
+            TraceOp::ReadFill => {
+                reads += 1;
+                let hit = adaptive.get(&[key], now).unwrap().is_some();
+                if !hit {
+                    write(&mut adaptive, key, 1, cost, now);
+                }
+                hit
+            }
+            TraceOp::Write => {
+                write(&mut adaptive, key, 1, cost, now);
+                true
+            }
+            TraceOp::Delete => adaptive.delete(&[key], now),
+            TraceOp::Expire => adaptive.expire(&[key], 2, now).unwrap(),
+        };
+        for kind in PolicyKind::ALL {
+            let i = kind.index();
+            let cache = &mut references[i];
+            let result = match op {
+                TraceOp::ReadFill => {
+                    let hit = cache.get(&[key], now).unwrap().is_some();
+                    if hit {
+                        hits[i] += 1;
+                    } else {
+                        costs[i] += u128::from(cost);
+                    }
+                    hit
+                }
+                TraceOp::Write => true,
+                TraceOp::Delete => cache.delete(&[key], now).is_some(),
+                TraceOp::Expire => cache.set_expiration(&[key], now, deadline),
+            };
+            if op == TraceOp::Write || (op == TraceOp::ReadFill && !result) {
+                cache
+                    .put_at(
+                        Bytes::copy_from_slice(&[key]),
+                        Bytes::from_static(b"x"),
+                        PutOptions {
+                            cost: Cost { micro_usd: cost },
+                            ..Default::default()
+                        },
+                        now,
+                    )
+                    .unwrap();
+            }
+            if kind == PolicyKind::Lru {
+                assert_eq!(outcome, result, "{trace:?}, step {step}");
+            }
+        }
+        let controller = adaptive.adaptive().unwrap();
+        let closed = reads == window;
+        let candidate_costs = if closed {
+            controller.last_window_costs()
+        } else {
+            controller.window_costs()
+        };
+        // With positive costs, comparison after every read distinguishes an
+        // observed hit (no cost) from a miss (the key's exact integer cost).
+        assert_eq!(candidate_costs, costs, "{trace:?}, step {step}");
+        let production_cost = if closed {
+            controller.last_production_window_cost()
+        } else {
+            controller.production_window_cost()
+        };
+        assert_eq!(production_cost, costs[0], "{trace:?}, step {step}");
+        assert_eq!(controller.window_ops(), if closed { 0 } else { reads });
+        assert_eq!(controller.pending_count(), 0);
+        assert_eq!(controller.switches(), 0, "{trace:?}, step {step}");
+        assert_eq!(adaptive.cache().policy().kind(), PolicyKind::Lru);
+        let stats = adaptive.stats();
+        assert_eq!(stats.production_hits, hits[0]);
+        assert_eq!(stats.shadow_lru_hits, hits[0]);
+        assert_eq!(stats.production_misses, reads - hits[0]);
+        assert_eq!(stats.shadow_lru_misses, reads - hits[0]);
+        assert_eq!(stats.production_cost_micro_usd, costs[0]);
+        assert_eq!(stats.shadow_lru_cost_micro_usd, costs[0]);
+        for &k in b"ab" {
+            assert_eq!(
+                adaptive.ttl(&[k], now),
+                references[0].ttl(&[k], now),
+                "{trace:?}, step {step}, TTL of {k}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bounded_two_key_traces_match_standalone_policies() {
+    // Exhaust all 8^4 traces over two keys and four operations, at capacities
+    // that hold either one or both keys, with positive and zero costs. No sleeps.
+    const OPS: [TraceOp; 4] = [
+        TraceOp::ReadFill,
+        TraceOp::Write,
+        TraceOp::Delete,
+        TraceOp::Expire,
+    ];
+    for encoded in 0..8usize.pow(4) {
+        let mut digits = encoded;
+        let trace: [(TraceOp, u8); 4] = std::array::from_fn(|_| {
+            let digit = digits % 8;
+            digits /= 8;
+            (OPS[digit / 2], b'a' + (digit % 2) as u8)
+        });
+        for max_entries in [1, 2] {
+            for costs in [[3, 17], [0, 0]] {
+                replay_short_trace(&trace, max_entries, costs);
+            }
+        }
+    }
+}
+
+#[test]
+fn short_windows_choose_cheaper_policy_and_leave_zero_cost_lru() {
+    // Two keys cannot distinguish eviction victims at the capacities above.
+    // A third key makes GDSF win on cost and creates a deterministic tie with LFU.
+    for (keys, expected_costs, winner) in [
+        (b"abca".as_slice(), [202, 202, 102], PolicyKind::Gdsf),
+        (b"aabca".as_slice(), [202, 102, 102], PolicyKind::Lfu),
+    ] {
+        let cfg = config(keys.len() as u64);
+        let s = replay(cfg, keys, &[(1, 100), (1, 1), (1, 1)]);
+        let controller = s.adaptive().unwrap();
+        assert_eq!(controller.last_window_costs(), expected_costs);
+        assert_eq!(controller.switches(), 1);
+        assert_eq!(s.cache().policy().kind(), winner);
+
+        let s = replay(cfg, keys, &[(1, 0); 3]);
+        let controller = s.adaptive().unwrap();
+        assert_eq!(controller.last_window_costs(), [0; 3]);
+        assert_eq!(controller.switches(), 0);
+        assert_eq!(s.cache().policy().kind(), PolicyKind::Lru);
+    }
+}
