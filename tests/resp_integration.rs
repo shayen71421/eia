@@ -1,4 +1,5 @@
 use bytes::{Buf, Bytes, BytesMut};
+use eia::economics::CostInput;
 use eia::engine::CacheConfig;
 use eia::engine::{EvictionPolicy, GdsfPolicy};
 use eia::lease::LeaseCoordinator;
@@ -8,6 +9,7 @@ use eia::state::{ServerState, StateConfig};
 use serde_json::Value;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -159,6 +161,63 @@ async fn standard_commands_and_ttl() {
     );
     assert_eq!(c.call(&["FLUSHDB"]).await, Frame::simple("OK"));
     assert_eq!(c.call(&["EXISTS", "a", "b"]).await, Frame::Integer(0));
+}
+
+#[test]
+fn state_ttl_keeps_subsecond_duration_until_exact_expiry() {
+    let mut state = ServerState::new(
+        StateConfig::default(),
+        GdsfPolicy::new(),
+        LeaseCoordinator::with_seed(0),
+    );
+    let now = Instant::now();
+    let ttl = Duration::from_millis(950);
+    let deadline = now + ttl;
+    state
+        .set(
+            Bytes::from_static(b"short"),
+            Bytes::from_static(b"value"),
+            CostInput::default(),
+            Some(ttl),
+            now,
+        )
+        .unwrap();
+
+    assert_eq!(state.ttl(b"short", now), Some(Some(ttl)));
+    let remaining = Duration::from_millis(1);
+    assert_eq!(
+        state.ttl(b"short", deadline - remaining),
+        Some(Some(remaining))
+    );
+    assert_eq!(state.ttl(b"short", deadline), None);
+    assert!(!state.exists(b"short", deadline));
+}
+
+#[tokio::test]
+async fn subsecond_px_ttl_rounds_down_to_zero_then_reports_missing() {
+    let server = start(10, 1000).await;
+    let mut c = Client::connect(server.addr).await;
+    // Send SET and TTL together to give the live TTL check the whole PX
+    // interval, without waiting for a round trip between the two commands.
+    let mut pipeline = encode(&command(&["SET", "short", "value", "PX", "950"]));
+    pipeline.extend(encode(&command(&["TTL", "short"])));
+    c.raw(&pipeline).await;
+    assert_eq!(c.read().await, Frame::simple("OK"));
+    assert_eq!(c.read().await, Frame::Integer(0));
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let ttl = c.call(&["TTL", "short"]).await;
+            if ttl == Frame::Integer(-2) {
+                break;
+            }
+            assert_eq!(ttl, Frame::Integer(0));
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("short-lived key did not expire");
+    assert_eq!(c.call(&["GET", "short"]).await, Frame::Bulk(None));
 }
 
 #[tokio::test]
