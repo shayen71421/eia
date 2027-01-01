@@ -76,6 +76,32 @@ fn byte_limit_and_oversized_rejection_preserves_existing() {
 }
 
 #[test]
+fn entry_at_byte_limit_fits_and_one_extra_byte_leaves_it_unchanged() {
+    let max_bytes = ENTRY_OVERHEAD + b"key".len() + b"value".len();
+    let mut c = cache(1, max_bytes);
+
+    assert!(put(&mut c, "key", "value").is_empty());
+    let seq = c.peek(b"key").unwrap().seq_id;
+    assert_eq!(c.peek(b"key").unwrap().value, b("value"));
+    assert_eq!(
+        (c.entry_count(), c.bytes_used(), c.evictions()),
+        (1, max_bytes, 0)
+    );
+
+    assert_eq!(
+        c.put(b("key"), b("value!"), PutOptions::default())
+            .unwrap_err(),
+        AdmissionError::Oversized
+    );
+    assert_eq!(c.peek(b"key").unwrap().value, b("value"));
+    assert_eq!(c.peek(b"key").unwrap().seq_id, seq);
+    assert_eq!(
+        (c.entry_count(), c.bytes_used(), c.evictions()),
+        (1, max_bytes, 0)
+    );
+}
+
+#[test]
 fn zero_entry_capacity_rejects_without_mutation() {
     let mut c = cache(0, 1000);
     assert_eq!(
