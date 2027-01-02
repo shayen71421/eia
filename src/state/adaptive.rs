@@ -83,7 +83,10 @@ impl Candidate {
         }
     }
     fn access(&mut self, key: &[u8], now: Instant) -> bool {
-        self.expire_key(key, now);
+        // No candidate entry can expire when none carries a TTL.
+        if self.expiring != 0 {
+            self.expire_key(key, now);
+        }
         if let Some(entry) = self.entries.get_mut(key) {
             self.seq = self.seq.saturating_add(1);
             entry.seq = self.seq;
@@ -411,5 +414,48 @@ impl AdaptiveController {
     }
     pub fn reset_counters(&mut self) {
         self.switches = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn candidate_access_without_ttls_preserves_victim_order() {
+        let now = Instant::now();
+        let config = CacheConfig {
+            max_entries: 2,
+            max_bytes: 130,
+        };
+        for kind in PolicyKind::ALL {
+            let mut candidate = Candidate::new(config, kind);
+            candidate.insert(Bytes::from_static(b"a"), 65, 42, None, now);
+            candidate.insert(Bytes::from_static(b"b"), 65, 42, None, now);
+            assert_eq!(candidate.expiring, 0);
+            assert!(candidate.access(b"a", now));
+            assert_eq!(candidate.policy.evict(), Some(Bytes::from_static(b"b")));
+        }
+    }
+
+    #[test]
+    fn candidate_access_still_removes_expired_ttl_entry() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(10);
+        let mut candidate = Candidate::new(
+            CacheConfig {
+                max_entries: 1,
+                max_bytes: 65,
+            },
+            PolicyKind::Lru,
+        );
+        candidate.insert(Bytes::from_static(b"a"), 65, 42, Some(deadline), now);
+        assert_eq!(candidate.expiring, 1);
+        assert!(candidate.access(b"a", now + Duration::from_millis(5)));
+        assert!(!candidate.access(b"a", deadline));
+        assert_eq!(candidate.expiring, 0);
+        assert_eq!(candidate.bytes, 0);
+        assert!(candidate.entries.is_empty());
     }
 }

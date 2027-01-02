@@ -697,3 +697,42 @@ Executed with `cargo bench --bench eviction -- 'realistic/' --noplot` on the sam
 | size_cost_100k | GDSF-f1 | 276.22 ms | 362.02 Kelem/s |
 | size_cost_100k | GDSF-f0 | 234.24 ms | 426.91 Kelem/s |
 | size_cost_100k | Adaptive | 967.33 ms | 103.38 Kelem/s |
+
+### Post-v0.2.0 Adaptive GET-path profiling and no-TTL guard · 2027-01-02
+
+This is a **local microbenchmark**, not a new CI throughput ranking. The host was Kali Linux 7.2.15 on an Intel Core i3-1215U (8 logical CPUs), <code>rustc 1.100.1</code>, CPU governor <code>powersave</code>, initial load average <code>4.59 / 2.92 / 2.06</code>. Release binaries were pinned with <code>taskset -c 0</code>. A standalone scratch probe outside the repo preloaded 128 or 10,000 resident 64-byte values at zero cost, warmed each stage with 10,000 hits, then measured 10 policy-rotated rounds of 100,000 hits per stage. The Adaptive production policy remained **LRU** throughout because cost was zero. The probe used a constant <code>Instant</code> inside each loop to isolate cache work from clock calls, no TTL, no eviction, and no network. Times are ns/op; IQR and range expose drift.
+
+| Resident keys | Stage | Min / median / max ns/op | IQR ns | Relative spread |
+|---:|---|---:|---:|---:|
+| 128 | Full <code>ServerState::get</code> LRU | 330.8 / 336.1 / 378.2 | 24.4 | 14.1% |
+| 128 | Full <code>ServerState::get</code> Adaptive (active LRU) | 942.7 / 957.1 / 988.5 | 18.3 | 4.8% |
+| 128 | Production <code>Cache::get</code> LRU / Adaptive | 164.2 / 164.4 medians | 8.9 / 5.6 | 8.0% / 5.2% |
+| 128 | Shadow LRU <code>access</code> | 127.7 / 130.6 / 135.0 | 3.9 | 5.6% |
+| 128 | All three Adaptive candidates, <code>record_read</code> | 494.9 / 509.2 / 528.5 | 16.5 | 6.6% |
+| 128 | LRU / LFU / GDSF index-only <code>upsert</code> | 99.8 / 122.6 / 116.9 medians | 4.0 / 3.5 / 5.2 | 9.6% / 5.1% / 11.6% |
+| 128 | <code>HashMap::get_mut</code> / uncontended mutex | 15.7 / 10.2 medians | 0.5 / 0.3 | 12.6% / 10.0% |
+| 10,000 | Full <code>ServerState::get</code> LRU | 523.5 / 560.2 / 587.6 | 41.9 | 11.4% |
+| 10,000 | Full <code>ServerState::get</code> Adaptive (active LRU) | 2,123.5 / 2,163.4 / 2,225.3 | 27.7 | 4.7% |
+| 10,000 | Production <code>Cache::get</code> LRU / Adaptive | 272.4 / 268.2 medians | 29.1 / 23.0 | 21.1% / 26.0% |
+| 10,000 | Shadow LRU <code>access</code> | 182.7 / 189.5 / 211.0 | 9.8 | 15.0% |
+| 10,000 | All three Adaptive candidates, <code>record_read</code> | 1,106.9 / 1,146.8 / 1,203.9 | 32.9 | 8.5% |
+
+These **independent timings are not additive**: different runs have different cache locality and compiler inlining. A separate 10-round pass with temporary, removed profiling accessors measured candidate LRU/LFU/GDSF medians of **136.7 / 157.3 / 159.8 ns** at 128 keys, and **233.5 / 264.0 / 272.9 ns** at 10,000 keys. The corresponding three-candidate aggregate medians were **502.1** and **1,142.7 ns**. The fixed arithmetic sentinel stayed near 0.9–1.2 ns/op but is less sensitive than the unchanged LRU path; the latter changed by several percent across sessions. At 128 keys the candidate path accounts for a large measured portion of Adaptive's ~621 ns state-level gap. The remaining difference includes extra map checks, key copies, controller counters, production/shadow interaction, and layout effects; it is **not** a profiler-assigned exclusive cost. Production index work alone was nearly equal between LRU and Adaptive, and uncontended mutex overhead was small. This does not measure contended lock waiting or RESP2/Tokio/socket cost.
+
+Two isolated hypotheses were tested with **alternating baseline and experimental release binaries** on the same pinned core, rotating which binary ran first. Each version rebuilt the same resident set before each sample.
+
+| Experiment and working set | Baseline median | Experiment median | Verdict |
+|---|---:|---:|---|
+| No-TTL candidate expiry guard, 128 keys, 10 pairs × 200,000 hits: full Adaptive GET | 959.27 ns | 933.33 ns | Kept: paired median −2.82%; all 10 pairs faster |
+| Same, 128 keys: three-candidate read | 505.06 ns | 462.71 ns | Paired median −8.45% |
+| Same, 128 keys: unchanged full LRU control | 340.06 ns | 350.13 ns | Control drifted +1.50% paired median |
+| Same, 10,000 keys: full Adaptive GET | 1,745.60 ns | 1,693.04 ns | Kept with caution: paired median −2.06%; 8 of 10 pairs faster |
+| Same, 10,000 keys: three-candidate read | 880.91 ns | 870.01 ns | Paired median −3.40% |
+| Explicit candidate loop instead of <code>array::from_fn</code>, 128 keys, 5 pairs × 100,000 hits: full Adaptive GET | 935.7 ns | 936.0 ns | Reverted: no stable gain |
+| Same loop, 10,000 keys: full Adaptive GET | 1,762.4 ns | 1,782.4 ns | Reverted: slower median |
+
+The 10,000-key expiry comparison had two reversed Adaptive pairs; one sentinel sample spiked by 26.6%, so the small end-to-end gain needs confirmation on a quieter host. The 128-key candidate-path reduction was consistent in every pair; its full GET gain was also consistently positive after adjusting for the LRU control. Only the expiry guard remained. It skips <code>Candidate::expire_key</code>'s map lookup when the candidate's <code>expiring</code> count is zero; entries with TTL still take the original path. It changes neither frequency nor sequence updates nor any policy-index ordering.
+
+Equivalence checks compared **all 35 rows and 17 non-timing columns** of the deterministic <code>cargo bench --locked --bench workloads -- --realistic</code> CSV before/after: hits, misses, evictions, logical bytes, shadow/adaptive bytes, policy switches, active policy, integer assumed cost, shadow cost, and savings all matched exactly. The seven-read synthetic Wikimedia fixture's hit-rate and TTFB-proxy summary files matched byte-for-byte. That fixture is only a format/equivalence smoke test. New candidate tests cover no-TTL victim ordering for LRU/LFU/GDSF and the exact TTL expiration boundary; the full existing test suite covers broader cost, admission, and switch behavior. No <code>SPEC.md</code> or financial-accounting formula changed.
+
+The next measured target is the three candidate policy-index updates: each hit still changes sequence (and LFU frequency), so skipping BTree remove/reinsert merely because GDSF's **cost term** is zero would break recency tie order. Any index/layout replacement needs a differential victim-order test and alternating-binary A/B, especially after the earlier [slot-index negative result](#post-v020-lru-slot-index-experiment-not-retained). Contended lock wait and the RESP2 transport gap require a separate network profile.
