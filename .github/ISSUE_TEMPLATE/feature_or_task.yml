@@ -1,0 +1,36 @@
+name: Feature or focused task
+description: Propose a scoped change, test, documentation task, or benchmark improvement.
+title: "task: "
+body:
+  - type: markdown
+    attributes:
+      value: "Check existing issues and PRs first. For large v2 proposals, start a Discussion if the design needs agreement."
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: "Current behavior, relevant files/symbols, and the concrete gap."
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: Change
+      description: "Smallest reviewable change."
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: "Specific checks and observable outcomes."
+      placeholder: "- [ ] Add focused test\n- [ ] cargo fmt --check\n- [ ] cargo clippy --all-targets -- -D warnings\n- [ ] cargo test"
+    validations:
+      required: true
+  - type: textarea
+    id: out_of_scope
+    attributes:
+      label: Out of scope
+      description: "State boundaries and invariants, including SPEC.md when applicable."
+    validations:
+      required: true

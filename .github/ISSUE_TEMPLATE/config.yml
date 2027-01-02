@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Design discussion
+    url: https://github.com/shayen71421/eia/discussions
+    about: Discuss large v2 ideas or uncertain scope before a task issue.
+  - name: Contributing guide
+    url: https://github.com/shayen71421/eia/blob/main/CONTRIBUTING.md
+    about: Start here for checks, invariants, and PR scope.
+  - name: Security reporting
+    url: https://github.com/shayen71421/eia/blob/main/SECURITY.md
+    about: Read before sharing a potential vulnerability.

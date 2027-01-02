@@ -1,5 +1,7 @@
 # EIA protocol
 
+[README](../README.md) · [Architecture](ARCHITECTURE.md) · [Quickstart](QUICKSTART.md) · [Benchmarks](BENCHMARKS.md) · [Roadmap](ROADMAP.md) · [Contributing](../CONTRIBUTING.md) · [Original v1 spec](../SPEC.md)
+
 EIA accepts RESP2 arrays of bulk or simple strings as commands. Command names and option flags are case-insensitive; key and value bytes are binary-safe. Replies are RESP2 simple strings (`+`), bulk strings (`$`), integers (`:`), arrays (`*`), null bulk strings (`$-1`), or `-ERR` errors. Fragmented requests and multiple pipelined requests on one connection are supported. Malformed framing receives `-ERR` and closes the connection. Array count is limited to 1,024, bulk and simple strings to 16 MiB each, nesting to 16 and each encoded command to 33 MiB including framing. Pipelined commands have independent budgets. Lengths use unsigned decimal digits with the exact `-1` sentinel for null arrays and bulk strings. Integer frames use signed 64-bit values.
 
 Only the commands below are implemented. `COST.*` and `CACHE.LEASE.*` are **EIA extensions**, not standard Redis commands.

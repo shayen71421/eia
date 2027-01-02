@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-labelledby="title desc">
+  <title id="title">EIA — economic cache server</title>
+  <desc id="desc">Dark rounded banner with the EIA name, Rust and RESP2 identifiers, and a cost-aware cache diagram.</desc>
+  <rect x="1" y="1" width="1198" height="298" rx="24" fill="#102229" stroke="#36636a" stroke-width="2"/>
+  <path d="M0 230H1200M0 245H1200M0 260H1200" stroke="#28434a" stroke-width="1" opacity=".55"/>
+  <circle cx="1040" cy="150" r="121" fill="#18353a" stroke="#335860" stroke-width="2"/>
+  <rect x="914" y="87" width="106" height="48" rx="10" fill="#21464a" stroke="#68dec2" stroke-width="2"/>
+  <rect x="1061" y="87" width="106" height="48" rx="10" fill="#21464a" stroke="#68dec2" stroke-width="2"/>
+  <rect x="988" y="165" width="106" height="48" rx="10" fill="#68dec2"/>
+  <path d="M1020 111h40m0 0-9-8m9 8-9 8m63 20v26m0 0-9-9m9 9 9-9m-113-9v26m0 0-9-9m9 9 9-9" fill="none" stroke="#68dec2" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="70" y="82" fill="#68dec2" font-family="system-ui, sans-serif" font-size="19" font-weight="700" letter-spacing="3">RUST · RESP2 · v0.2.0</text>
+  <text x="65" y="184" fill="#f3f7f5" font-family="system-ui, sans-serif" font-size="116" font-weight="750" letter-spacing="-6">EIA</text>
+  <text x="70" y="232" fill="#cadad8" font-family="system-ui, sans-serif" font-size="25">Cost-aware eviction. Fenced leases. Observable trade-offs.</text>
+</svg>

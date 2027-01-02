@@ -1,19 +1,59 @@
 # EIA architecture
 
-EIA has two Tokio TCP listeners. The RESP2 listener accepts cache commands; the lightweight HTTP listener serves Prometheus text at `/metrics`. Each RESP2 connection buffers partial frames and processes pipelined frames in order. The parser enforces 1,024 array elements, 16 MiB bulk strings, and 16 levels of nesting. The connection reads at most 33 MiB per encoded command, with a fresh budget after each pipelined frame. Command dispatch calls the synchronous `ServerState` API and does not inspect eviction indexes.
+[README](../README.md) · [Quickstart](QUICKSTART.md) · [Protocol](PROTOCOL.md) · [Cost model](COST_MODEL.md) · [Benchmarks](BENCHMARKS.md) · [Roadmap](ROADMAP.md) · [Contributing](../CONTRIBUTING.md) · [Original v1 spec](../SPEC.md)
 
-`ServerState` holds Production Cache, Shadow LRU, cost classes, leases, bounded pending-miss attribution, and counters. Connections share one `Arc<std::sync::Mutex<ServerState<_>>>`. The lock covers each command mutation and snapshot, then is released before any socket write or other `.await`. A Tokio interval sweeps expired production entries, shadow entries, leases, and pending misses every 100 ms. Lazy expiration also occurs on relevant key operations.
+EIA has a Tokio RESP2 listener and a lightweight Tokio HTTP listener for <code>GET /metrics</code>. The cache is in memory; the server does not provide persistence, replication, authentication, or TLS.
 
-Production Cache owns `Bytes` keys and values, expiration timestamps, resolved cost snapshots, accounted sizes, access frequencies, and sequence IDs. Its policy index is sequence-ordered LRU, frequency-then-recency LFU, or GDSF ordered by fixed-point priority and sequence ID. LFU is a competitor inside opt-in Adaptive mode. Both entry and byte limits apply. Admission validates an entry before replacing a value or evicting a victim. Memory eviction and expiration have separate counters.
+~~~mermaid
+flowchart LR
+  Socket[TCP socket] --> Connection[server::connection::handle_connection]
+  Connection --> Parser[protocol::parser::parse_frame]
+  Parser --> Dispatch[protocol::commands::run]
+  Dispatch --> State[state::ServerState]
+  State --> Cache[engine::Cache and EvictionPolicy]
+  State --> Lease[lease::LeaseCoordinator]
+  State --> Shadow[shadow::ShadowLru]
+  State --> Adaptive[state::AdaptiveController]
+  State --> Econ[economics::CostClasses and CostStats]
+  Sweep[server::runtime::run_with_limit interval] --> State
+  HTTP[metrics::prometheus::run_with_limit] --> State
+~~~
 
-Shadow LRU stores key, logical size, recency, and expiration only. It never stores value bytes or changes Production decisions. It simulates the same logical limits and maintains its own sequence-ordered LRU. Its metadata footprint estimate is reported outside simulated cache capacity. The ordinary GET queue holds at most `max_entries` observations (minimum one) for 30 seconds by default. Each active lease can hold one additional observation until its own deadline. Both are included in pending counts. Known costs are charged when a production hit is a shadow miss, or when a later write resolves a production miss.
+## Module map
 
-The lease coordinator keeps a single global `u64` counter seeded from checked Unix epoch milliseconds. Each active lease records acquisition and expiration instants plus WAIT count. A valid commit checks token, expiration, size, cost class, and TTL before it stores a value. DEL, direct SET, `EXPIRE <= 0`, and FLUSHDB invalidate matching leases. No per-key token tombstones are retained.
+| Path | Responsibility / useful symbol |
+|---|---|
+| <code>src/config.rs</code>, <code>src/main.rs</code> | Clap CLI and listener/state setup; <code>Cli</code>, <code>main</code>. |
+| <code>src/server/connection.rs</code> | Bounded per-connection input, ordered pipelined replies, 64 KiB bounded reply buffer, QUIT close; <code>handle_connection</code>. |
+| <code>src/server/runtime.rs</code>, <code>src/server/limit.rs</code> | RESP accept loop, connection cap, 100 ms periodic expiry sweep; <code>run_with_limit</code>. |
+| <code>src/protocol/parser.rs</code>, <code>src/protocol/encoder.rs</code>, <code>src/protocol/commands.rs</code> | RESP2 frames, reply encoding, command validation and dispatch; <code>parse_frame</code>, <code>encode</code>, <code>run</code>. |
+| <code>src/state/mod.rs</code>, <code>src/state/pending.rs</code>, <code>src/state/adaptive.rs</code> | Atomic read/write path, bounded pending observations and three adaptive candidates; <code>ServerState</code>, <code>PendingReads</code>, <code>AdaptiveController</code>. |
+| <code>src/engine/cache.rs</code>, <code>src/engine/entry.rs</code>, <code>src/engine/{lru,lfu,gdsf,adaptive}.rs</code> | Production entry ownership, logical admission/size, policy indexes and switching; <code>Cache</code>, <code>Entry</code>, <code>EvictionPolicy</code>. |
+| <code>src/shadow/simulator.rs</code> | Metadata-only LRU counterfactual; <code>ShadowLru</code>. |
+| <code>src/lease/coordinator.rs</code> | Monotonic fencing tokens and active grants; <code>LeaseCoordinator</code>. |
+| <code>src/economics/{cost,cost_class,accounting,stats}.rs</code> | Integer micro-USD resolution, write-time class snapshots, counters and JSON reporting. |
+| <code>src/metrics/prometheus.rs</code> | Bounded HTTP header handling and Prometheus exposition; <code>render</code>, <code>run_with_limit</code>. |
 
-INFO, COST.STATS and `/metrics` sweep expired entries and leases under the same lock before taking a snapshot. `COST.STATS CLASSES` is counted and `TOPKEYS` selected under the lock; `TOPKEYS` is sorted and both are formatted after it is released. Financial totals remain integer micro-USD. JSON adds decimal USD strings and presentation ratios; Prometheus exposes the exact integer totals and a signed savings gauge. The server does not persist data or replicate it.
+## Request lifecycle and lock boundary
 
-## Opt-in adaptive policy
+<code>handle_connection</code> reads a partial frame into a bounded buffer, calls <code>parse_frame</code>, and dispatches complete frames in order. Each command locks the shared <code>Arc&lt;std::sync::Mutex&lt;ServerState&lt;_&gt;&gt;&gt;</code>, mutates or snapshots synchronous state, then **drops the guard before any socket write or other await**. Encoded replies are batched up to 64 KiB; QUIT flushes preceding replies before closing. Bad framing returns an error and closes that connection. The parser limits arrays to 1,024 elements, bulk strings to 16 MiB, nesting to 16, and an encoded command to 33 MiB. See [protocol limits](PROTOCOL.md).
 
-`--eviction-policy adaptive` starts production on LRU. Three additional metadata-only candidates simulate LRU, LFU, and GDSF with initial frequency 1 under the same logical `max_entries`, `max_bytes`, TTL, and admission constraints. Their key records include logical size, snapshotted cost, access frequency, sequence, and expiry, but never a value. Candidate observations follow the same GET budget and lease deadlines as Shadow LRU. GET or a granted lease counts one read; WAIT does not. A known production hit can immediately price a candidate miss; a production miss is priced only when its successful SET/COMMIT reveals the cost. Direct SET updates candidates without adding a hit or miss.
+On GET, <code>ServerState::get</code> checks production expiry and the active policy, then updates Shadow LRU and, in adaptive mode, the metadata-only LRU/LFU/GDSF-f1 candidates. A miss has no invented cost: a bounded pending observation may be priced when a later SET or lease COMMIT supplies a cost. Direct SET without a pending miss updates simulators without charging a read. [Cost attribution](COST_MODEL.md) specifies the cases.
 
-Each evaluation window tracks integer micro-USD cost for all three candidates and for the actual active production policy. Comparing alternatives with actual production cost matters after a switch: a candidate that has simulated one policy since startup can diverge from a production index rebuilt mid-run. At the end of a window, the lowest-cost *alternative* is chosen only if it beats production by `--adaptive-min-gain-bps` and the switch cooldown has elapsed. Window counters reset while cumulative COST.STATS totals remain. A switch builds a new index from resident entries sorted by sequence ID. Values, entry metadata, bytes, and counters stay in the cache; the new GDSF index starts with a fresh inflation value. The additional candidate metadata is reported separately from the original Shadow LRU metadata and production logical bytes.
+Production <code>Cache</code> stores <code>Bytes</code> keys and values, resolved cost, class snapshot, logical accounted size, frequency, sequence, and optional expiry. Admission checks size and limits before replacing or evicting. LRU orders by sequence, LFU by frequency then recency, and GDSF by fixed-point priority then sequence. The entry's accounted size already includes <code>ENTRY_OVERHEAD = 64</code>; GDSF does not add it again. Expirations and memory evictions are distinct counters.
+
+Shadow LRU stores no value bytes and cannot change production decisions. Adaptive's candidates likewise store metadata only and enforce the same logical entry/byte caps. Their **estimated metadata bytes are separate and additive**; neither is part of the production logical byte cap. Adaptive switches the production policy only after a completed cost window passes its gain/cooldown rules; the switch re-indexes resident entries without dropping their values or changing class snapshots or TTLs. It remains cost-only on unpriced traffic.
+
+<code>LeaseCoordinator</code> uses one monotonic token counter and one active lease per key, with no permanent per-key tombstones. DEL, direct SET, EXPIRE with a nonpositive TTL, and FLUSHDB invalidate matching grants. WAIT replies do not create a second production miss. A commit checks its exact unexpired token and validates options before consuming the grant.
+
+The RESP loop sweeps expired production, shadow, lease, and pending records every 100 ms; relevant key operations also expire lazily. <code>INFO</code>, <code>COST.STATS</code>, and <code>/metrics</code> snapshot under the same lock. JSON formatting or socket I/O follows after release where applicable. See [observability and accounting](COST_MODEL.md).
+
+## Where to make a focused change
+
+- RESP syntax or reply: <code>src/protocol/</code>, then <code>tests/resp_integration.rs</code> or <code>tests/resp_boundaries.rs</code>. Coordinate with an existing issue/PR before editing shared tests.
+- Cache policy or admission: <code>src/engine/</code>, then <code>tests/engine.rs</code>, <code>tests/gdsf.rs</code>, <code>tests/lfu.rs</code>, and relevant replay tests. Preserve exact tie ordering and cost arithmetic.
+- Leases or read attribution: <code>src/lease/</code> and <code>src/state/</code>, then <code>tests/leases.rs</code> and <code>tests/shadow.rs</code>.
+- Stats/HTTP: <code>src/economics/stats.rs</code> or <code>src/metrics/prometheus.rs</code>, then <code>tests/economics.rs</code> and <code>tests/metrics_http.rs</code>.
+- Benchmarks: <code>benches/</code> or <code>scripts/bench/</code>. Run the relevant replay/tests and record hardware, interleaved rounds, drift, and negative results in [BENCHMARKS.md](BENCHMARKS.md).
+
+Read [CONTRIBUTING.md](../CONTRIBUTING.md) and the immutable [v1 spec](../SPEC.md) before changing behavior.

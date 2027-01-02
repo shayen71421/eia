@@ -1,5 +1,7 @@
 # EIA cost model
 
+[README](../README.md) · [Architecture](ARCHITECTURE.md) · [Quickstart](QUICKSTART.md) · [Benchmarks](BENCHMARKS.md) · [Roadmap](ROADMAP.md) · [Contributing](../CONTRIBUTING.md) · [Original v1 spec](../SPEC.md)
+
 All stored costs and accumulated financial totals are integer micro-USD. Each entry snapshots its resolved `Cost { micro_usd: u64 }` and optional class name at write time. Updating a named class changes subsequent SETs and lease commits only; existing entry costs and GDSF priorities do not change retroactively. An explicit class name must resolve even if `COST_MICROUSD` overrides its amount.
 
 Cost resolution is deterministic: explicit `COST_MICROUSD`, then named `CLASS`, then supplied `COST_MS × --ms-to-microusd`, then observed lease fill time times that rate, then zero. Multiplication saturates. Without a configured rate, milliseconds remain telemetry only. Observed fill latency includes scheduling and network delays and is not a measurement of pure compute time.
