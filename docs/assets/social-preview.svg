@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="title desc">
+  <title id="title">EIA — Rust economic cache server</title>
+  <desc id="desc">Social preview card describing EIA's verified RESP2, cost-aware eviction, leases, and Shadow LRU features.</desc>
+  <rect width="1280" height="640" fill="#e7f0ed"/>
+  <rect x="24" y="24" width="1232" height="592" rx="35" fill="#102229"/>
+  <path d="M25 475H1255M25 505H1255M25 535H1255" stroke="#25454b" opacity=".8"/>
+  <circle cx="1040" cy="318" r="200" fill="#1a393d" stroke="#376168" stroke-width="3"/>
+  <rect x="869" y="234" width="133" height="64" rx="12" fill="#255055" stroke="#68dec2" stroke-width="3"/>
+  <rect x="1078" y="234" width="133" height="64" rx="12" fill="#255055" stroke="#68dec2" stroke-width="3"/>
+  <rect x="974" y="353" width="133" height="64" rx="12" fill="#68dec2"/>
+  <path d="M1002 265h76m-10-10 10 10-10 10m67 24v54m-10-10 10 10 10-10m-238-54v54m-10-10 10 10 10-10" fill="none" stroke="#68dec2" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="82" y="119" fill="#68dec2" font-family="system-ui, sans-serif" font-size="25" font-weight="700" letter-spacing="3">RUST  ·  RESP2  ·  v0.2.0</text>
+  <text x="74" y="300" fill="#f5faf8" font-family="system-ui, sans-serif" font-size="168" font-weight="750" letter-spacing="-8">EIA</text>
+  <text x="84" y="380" fill="#e2eeeb" font-family="system-ui, sans-serif" font-size="39" font-weight="650">An economic cache server.</text>
+  <text x="84" y="433" fill="#b9ceca" font-family="system-ui, sans-serif" font-size="27">GDSF · Adaptive · fencing leases · Shadow LRU</text>
+  <text x="84" y="569" fill="#93b5ae" font-family="system-ui, sans-serif" font-size="22">github.com/shayen71421/eia</text>
+</svg>

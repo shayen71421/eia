@@ -1,5 +1,7 @@
 # EIA benchmarks
 
+[README](../README.md) · [Architecture](ARCHITECTURE.md) · [Quickstart](QUICKSTART.md) · [Benchmarks](BENCHMARKS.md) · [Roadmap](ROADMAP.md) · [Contributing](../CONTRIBUTING.md) · [Original v1 spec](../SPEC.md)
+
 ## Four-track manual benchmark harness
 
 The manual workflow separates four measurements. Trigger **Actions → Manual benchmarks → Run workflow** on the branch containing this harness. Default inputs: `rounds=5`, `raw_requests=20000` for P=1, `raw_requests_p16=200000` for P=16, `eviction_ops=20000`, `include_external=true`, `run_public_trace=false`, `real_trace_url=https://analytics.wikimedia.org/published/datasets/caching/2019/text/cache-t-15.gz`, `real_trace_format=wikimedia-2019-text`, `real_trace_max_ops=500000`. The runner is `ubuntu-24.04` with a 90-minute job limit. Artifacts contain per-run CSV, Markdown summaries, environment/tool versions, and logs; downloaded datasets and converted request rows stay out of the artifact. A failed public trace download/conversion is logged as **SKIPPED** without fabricating rows. GitHub-hosted VMs are shared; results are same-job snapshots, not dedicated bare-metal throughput claims.

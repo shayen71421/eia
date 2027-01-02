@@ -1,5 +1,7 @@
 # EIA design decisions
 
+[README](../README.md) · [Architecture](ARCHITECTURE.md) · [Quickstart](QUICKSTART.md) · [Benchmarks](BENCHMARKS.md) · [Roadmap](ROADMAP.md) · [Contributing](../CONTRIBUTING.md) · [Original v1 spec](../SPEC.md)
+
 - **Single atomic boundary.** One `Arc<std::sync::Mutex<ServerState<_>>>` covers cache, policy, Shadow LRU, leases, pending misses, classes, and accounting. Synchronous dispatch finishes before socket writes or any `.await`. This favors correctness and clear fencing semantics over maximum multicore write throughput.
 - **Logical sizing.** The engine computes key + value + 64 bytes; the 64-byte `ENTRY_OVERHEAD` is an estimate, not allocator RSS. GDSF consumes that already accounted size without adding overhead again. Shadow metadata is reported separately from logical cache capacity.
 - **Checked fencing.** Lease tokens use one global `u64` counter with checked epoch-millisecond seed and checked increments. The standalone coordinator supports the full counter. The server stops new grants before exceeding the signed RESP2 integer range. Tokens increase within one process lifetime. There are no permanent per-key token tombstones, so memory does not grow with historical keys.

@@ -1,115 +1,69 @@
+<p align="center"><img src="docs/assets/eia-banner.svg" alt="EIA: a Rust RESP2 cache with cost-aware eviction" width="100%"></p>
+
 # EIA
 
-[![CI](https://github.com/shayen71421/eia/actions/workflows/ci.yml/badge.svg)](https://github.com/shayen71421/eia/actions/workflows/ci.yml)
+[![CI](https://github.com/shayen71421/eia/actions/workflows/ci.yml/badge.svg)](https://github.com/shayen71421/eia/actions/workflows/ci.yml) [![MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![v0.2.0](https://img.shields.io/badge/release-v0.2.0-blue.svg)](https://github.com/shayen71421/eia/releases/tag/v0.2.0)
 
-**The cache that optimizes your bill, not your hit rate.**
+EIA is an in-memory Rust cache server implementing a [RESP2 command subset](docs/PROTOCOL.md). It combines cost-aware eviction, opt-in Adaptive policy selection, server-side fencing leases, Shadow LRU comparison, and Prometheus metrics. Current package and release: **v0.2.0**.
 
-EIA is a RESP2-compatible in-memory cache implementing the [documented command subset](docs/PROTOCOL.md). It combines four primitives inside one server:
+[Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Quickstart](docs/QUICKSTART.md) · [Roadmap](docs/ROADMAP.md) · [v1 spec](SPEC.md) · [Contributing](CONTRIBUTING.md) · [Good first issues](https://github.com/shayen71421/eia/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) · [Help wanted](https://github.com/shayen71421/eia/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
 
-- **Cost-aware GDSF eviction** ranks entries by integer micro-USD recomputation cost, accounted size, and access frequency. Named cost classes use write-time snapshots.
-- **Native single-flight leases** (`CACHE.LEASE.*`) use fencing tokens that increase within a server process. `DEL`, direct `SET`, `EXPIRE <= 0`, and `FLUSHDB` invalidate active leases.
-- **Metadata-only Shadow LRU** simulates conventional LRU under the same logical capacity limits. Its counterfactual eviction savings are separate from stampede avoidance.
-- **Built-in observability** exposes `COST.STATS*` JSON replies and Prometheus metrics at `/metrics` with the `eia_` prefix.
+## Why this exists
 
-EIA does not claim to invent economic caching, GDSF, single-flight, or shadow caching. Its contribution is bringing cost-aware eviction, server-side leases with fencing tokens, Shadow LRU counterfactual savings, and Prometheus observability into one Rust RESP2 server.
+A hit rate treats a cheap cached value and an expensive recomputation alike. EIA lets writes carry integer micro-USD costs or named cost classes. GDSF weighs that cost with size and frequency; optional Adaptive compares metadata-only LRU, LFU, and GDSF-f1 candidates using **known** fill costs. Unpriced traffic stays unpriced: Adaptive does not invent a unit cost. Cost classes are snapshotted on write.
 
-The opt-in `--eviction-policy adaptive` mode runs metadata-only LRU, LFU, and GDSF-f1 competitors under the same limits. At the first hit or successful write after reaching the read threshold (default 2,000), it compares their known-cost estimates with the observed active-policy cost and switches only when an alternative clears the configured gain and cooldown gates. A switch re-indexes resident entries without dropping values, costs, frequencies, or TTLs. This is a heuristic inspired by adaptive caching research, not an optimal-policy guarantee.
+A lease grants one client a fencing token to fill a missing key while competitors receive WAIT. A separate Shadow LRU estimates what the same logical cache limits would have cost under LRU. Its eviction-savings estimate is **counterfactual**, not realized cash savings. The v1 stampede counter is **WAIT-reply-weighted and retry-inclusive**, not a count of unique clients or measured prevented expenditure. See [cost accounting](docs/COST_MODEL.md) and [design decisions](docs/DESIGN_DECISIONS.md). EIA builds on established GDSF, lease, single-flight, and adaptive caching ideas; it does not claim to invent them.
 
-```mermaid
-flowchart LR
-    client[RESP2 client] --> connection[server::connection + protocol::parser]
-    connection --> state
-    sweep[server::runtime periodic sweep] --> state
-    metrics[metrics::prometheus /metrics listener] --> state
-    subgraph state[Single Mutex state::ServerState]
-        engine[engine::Cache + active EvictionPolicy]
-        leases[lease::LeaseCoordinator]
-        shadows[shadow::ShadowLru + state::AdaptiveController]
-        classes[economics::CostClasses + CostStats]
-    end
-```
+## Verified benchmark snapshot
 
-## Larger-capacity results
+These are five-sample, same-job snapshots on shared four-vCPU GitHub VMs. Each 64-client, P=16 GET sample used 200,000 requests. Policies/servers ran in rotated order; shared-host drift and different CPUs limit cross-run inference. [The full benchmark record](docs/BENCHMARKS.md) includes methods, variance, other workloads, and negative results.
 
-These are deterministic in-process traces with 1,000 entries and a 4 MiB logical byte cap. Policy columns share the same inputs. Economic counts come from the reproducible trace; elapsed times are medians of five release runs. Adaptive includes the full Shadow LRU and accounting path, so its runtime measures more than the policy controller alone. See [methodology, timing ranges, and complete tables](docs/BENCHMARKS.md).
-
-| Workload | Policy | Hits / misses | Hit rate | Est. recomputation cost | Evictions | Shadow / adaptive metadata | Median elapsed |
-|---|---|---:|---:|---:|---:|---:|---:|
-| LLM mixed-cost, 100k | LRU | 73,683 / 26,317 | 73.68% | $192.145150 (`192,145,150` µUSD) | 25,317 | 0 / 0 B | 58.41 ms |
-| LLM mixed-cost, 100k | GDSF-f1 | 72,203 / 27,797 | 72.20% | $78.183300 (`78,183,300` µUSD) | 26,797 | 0 / 0 B | 58.73 ms |
-| LLM mixed-cost, 100k | Adaptive | 72,246 / 27,754 | 72.25% | $79.929400 (`79,929,400` µUSD) | 26,754 | 71,411 / 286,704 B | 207.44 ms |
-| Shifting uniform-cost, 100k | LRU | 78,777 / 21,223 | 78.78% | $2.122300 (`2,122,300` µUSD) | 20,223 | 0 / 0 B | 51.48 ms |
-| Shifting uniform-cost, 100k | GDSF-f1 | 70,782 / 29,218 | 70.78% | $2.921800 (`2,921,800` µUSD) | 28,218 | 0 / 0 B | 64.89 ms |
-| Shifting uniform-cost, 100k | Adaptive | 78,337 / 21,663 | 78.34% | $2.166300 (`2,166,300` µUSD) | 20,663 | 73,901 / 292,820 B | 206.53 ms |
-| Shift → LLM → shift, 150k | LRU | 115,350 / 34,650 | 76.90% | $103.810250 (`103,810,250` µUSD) | 33,650 | 0 / 0 B | 80.01 ms |
-| Shift → LLM → shift, 150k | GDSF-f1 | 85,078 / 64,922 | 56.72% | $51.715450 (`51,715,450` µUSD) | 63,922 | 0 / 0 B | 111.75 ms |
-| Shift → LLM → shift, 150k | Adaptive | 114,085 / 35,915 | 76.06% | $50.209350 (`50,209,350` µUSD) | 34,915 | 73,882 / 291,280 B | 306.79 ms |
-
-On the 100k LLM trace, GDSF-f1 cut estimated recomputation cost by **59.31%** versus LRU despite a 1.48 percentage-point lower hit rate. Across the 150k shift → LLM → shift trace, Adaptive cost **51.63% less than static LRU** and **2.91% less than static GDSF-f1**. It ended the middle phase on GDSF-f1 and the final phase on LRU.
-
-Adaptive cost **2.07% more** than LRU on the uniform shifting workload and **14.92% more** in the last 50k reads of the phase-change trace. Adaptive also used more CPU time and metadata than the direct-cache baselines. The Shadow and adaptive columns report separate logical estimates outside the production limit. Add them to estimate the total simulation overhead in bytes.
-
-## CI benchmark snapshots
-
-Two completed runs on shared four-vCPU VMs used five samples per configuration and 200,000 requests per P=16 sample. These are **within-run comparisons**; different Xeon and EPYC CPU models mean differences between the columns do not establish a speedup. Full methods, distributions, and caveats are in [BENCHMARKS.md](docs/BENCHMARKS.md).
-
-| 64-client GET, P=16 median ops/s | Run #7 · Xeon 6975P-C | 2026-12-27 · AMD EPYC 9V74 |
+| Median ops/s, 64-client GET P=16 | Run #7 Xeon 6975P-C | 2026-12-27 EPYC 9V74 |
 |---|---:|---:|
 | EIA LRU | 414,079 | 589,970 |
 | EIA GDSF | 374,532 | 571,429 |
 | EIA Adaptive | 149,031 | 243,013 |
-| Memcached | 676,977 | 304,829 |
-| Valkey | 1,834,862 | 1,324,503 |
 | Redis | 1,869,159 | 1,333,333 |
+| Valkey | 1,834,862 | 1,324,503 |
+| Memcached | 676,977 | 304,829 |
 
-Within the Xeon and EPYC runs respectively, LRU was **2.78× / 2.43×** faster than Adaptive, and Redis was **4.51× / 2.26×** faster than EIA LRU. Valkey also led EIA in both runs; Memcached led EIA LRU on Xeon but trailed it on EPYC. Memcached used a separate ASCII client and different memory accounting, so its row is not an apples-to-apples RESP2 comparison.
+Within those respective jobs, EIA LRU was 2.78× and 2.43× faster than Adaptive; Redis was 4.51× and 2.26× faster than EIA LRU. Memcached used a separate ASCII client and different memory accounting, so its row is not a direct RESP2 comparison. Cross-job differences do **not** prove a speedup.
 
-On a **synthetic assumed-cost** eviction trace, GDSF had **64.9% hits / 24,531,900 µUSD** estimated recomputation cost, LRU **51.7% / 49,207,800 µUSD**, and Adaptive **63.9% / 26,521,000 µUSD**. GDSF's assumed cost was **50.1% lower** than LRU's; this is not measured cash savings. Memcached had higher throughput than EIA on this trace (**36,257 ops/s** on Xeon; **22,720 ops/s** on EPYC), with no dollar cost assigned.
+In a **synthetic, assumed-cost** eviction trace, GDSF reached 64.9% hits and 24,531,900 µUSD estimated recomputation cost versus LRU's 51.7% and 49,207,800 µUSD; Adaptive reached 63.9% and 26,521,000 µUSD. These are assumptions, not billed savings. On the **real Wikimedia 2019 500,000-request read-only slice**, LFU led at the 10% byte cap: 26.886% hits versus 23.386% for LRU, zero-cost GDSF-f1, and cost-only Adaptive. The separate TTFB experiment is a latency proxy, **not** verified origin cost or USD.
 
-On the **real Wikimedia 2019 `cache-t-15.gz` 500,000-request replay**, direct LFU reached **26.886%** hits at the 10% byte cap, versus **23.386%** for LRU, GDSF-f1, and strictly cost-only Adaptive. Unpriced traffic gives Adaptive no positive economic signal; it does not invent a unit cost. A separate TTFB sensitivity replay uses response time as a latency proxy. It lacks `X-Cache` hit/miss flags and is **neither verified origin recomputation cost nor USD**.
+A post-v0.2.0 slot-backed LRU experiment passed equivalence checks but showed **no repeatable speedup**; its Adaptive state GET median rose from 1,009 to 1,458 ns/op in sequential-block local samples. The change was reverted. [Read the negative experiment and drift caveat](docs/BENCHMARKS.md#post-v020-lru-slot-index-experiment-not-retained).
 
-In the controlled lease lifecycle, **320 baseline fills became 20 leased fills**: 300 fewer measured fills, or **3,000,000 µUSD at an assumed 10,000 µUSD/fill**. There were **20 contended lease commits**, zero stale-token errors, and zero leftover active leases. The roughly **23 million µUSD** v1 `stampede_avoided_micro_usd` counter is a separate, retry-inclusive **WAIT-reply-weighted estimate**, not the measured fill difference.
+## How requests flow
 
-## Why hit rate can mislead
+~~~mermaid
+flowchart LR
+  C[RESP2 client] --> P[server::connection + protocol::parser]
+  P --> D[protocol::commands]
+  D --> S[Single Mutex: state::ServerState]
+  S --> E[engine::Cache + active policy]
+  S --> L[lease::LeaseCoordinator]
+  S --> A[shadow::ShadowLru + AdaptiveController]
+  S --> K[economics::CostClasses + CostStats]
+  W[server::runtime periodic sweep] --> S
+  M[metrics::prometheus /metrics] --> S
+~~~
 
-These are **synthetic, deterministic 20,000-operation traces** with a 16-entry cache. Elapsed times come from one run; the generator, full 400-operation results, and Criterion timings are in [BENCHMARKS.md](docs/BENCHMARKS.md).
+Each command releases the state lock before socket I/O awaits. Production entries and policy indexes share logical byte/entry limits; simulator metadata is reported separately. [Architecture details](docs/ARCHITECTURE.md).
 
-| Workload | Policy | Hit rate | Est. recomputation cost | Evictions | Shadow metadata | Elapsed |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| Expensive LLM | LRU | 24.85% | $95.606600 (`95,606,600` µUSD) | 15,015 | 0 B | 5.16 ms |
-| Expensive LLM | GDSF (`initial_freq=0`) | 25.05% | $26.523650 (`26,523,650` µUSD) | 14,973 | 0 B | 4.96 ms |
-| Expensive LLM | **GDSF (`initial_freq=1`)** | **25.09%** | **$1.148750 (`1,148,750` µUSD)** | 14,967 | 0 B | 5.05 ms |
-| Expensive LLM | GDSF (`f1`) + Shadow/accounting | 25.09% | $1.148750 (`1,148,750` µUSD) | 14,967 | 1,119 B | 11.88 ms |
-| Shifting hot-set | **LRU** | **83.80%** | **$0.323900 (`323,900` µUSD)** | 3,223 | 0 B | 3.50 ms |
-| Shifting hot-set | GDSF (`initial_freq=1`) | 81.74% | $0.365200 (`365,200` µUSD) | 3,636 | 0 B | 3.38 ms |
-| Shifting hot-set | GDSF (`initial_freq=0`) | 80.13% | $0.397400 (`397,400` µUSD) | 3,958 | 0 B | 3.28 ms |
-| Shifting hot-set | GDSF (`f1`) + Shadow/accounting | 81.74% | $0.365200 (`365,200` µUSD) | 3,636 | 1,119 B | 8.26 ms |
-
-On the mixed-cost LLM trace, GDSF-f1 has a 0.24 percentage-point higher hit rate than LRU and **98.8% lower estimated recomputation cost** (83.2×). GDSF-f0 costs 23.1× more than f1: an expensive new entry starts with no cost-weighted priority until it is accessed again. On the uniform-cost shifting hot-set, GDSF-f1 costs 12.8% more than LRU and has a 2.06 percentage-point lower hit rate as formerly hot keys retain frequency.
-
-Shadow LRU and standalone LRU agreed on hits, misses and cost in both runs. On the shifting hot set, the live estimate correctly shows **−41,300 µUSD** in savings. These figures describe synthetic requests and estimated costs. `coalesced_waits` counts `WAIT` replies to competing `CACHE.LEASE.ACQUIRE` calls, including retries by the same client, rather than unique client identities. The `+ Shadow/accounting` timings include the full server-state path; they do not isolate Shadow LRU CPU cost.
-
-## Build and run
+## Quickstart
 
 Rust stable with edition 2024 support is required.
 
-```sh
+~~~sh
 git clone https://github.com/shayen71421/eia.git
-
 cd eia
-cargo build --release
-cargo test
-cargo run --release -- --host 127.0.0.1 --port 6379 --metrics-port 9090 \
-  --max-entries 100000 --max-bytes 67108864 --eviction-policy gdsf --initial-freq 1
-```
+cargo build --release --locked
+target/release/eia --host 127.0.0.1 --port 6379 --metrics-port 9090 --eviction-policy gdsf --initial-freq 1
+~~~
 
-The default policy is GDSF with `--initial-freq 1`. Use `--eviction-policy lru` for a recency baseline or `--initial-freq 0` to compare GDSF admission behavior. Opt in to the controller with `--eviction-policy adaptive`; tune it with `--adaptive-window-ops` (default 2000), `--adaptive-cooldown-ops` (default 1000), and `--adaptive-min-gain-bps` (default 300, or 3%). Adaptive requires `--initial-freq 1`. `--ms-to-microusd RATE` converts supplied or observed milliseconds into micro-USD; without it, durations are telemetry only. `cargo run -- --help` lists all flags. Structured logs honor `RUST_LOG`. The Prometheus listener uses port 9090 by default. `--max-connections` (default 512) caps the RESP clients served at once; a client beyond it receives `-ERR max number of clients reached` and is closed. `--max-metrics-connections` (default 64) does the same for the metrics listener, which answers `503 Service Unavailable`. A slot comes back when its connection closes, normally or on an error. Keep both limits together below the process's open-file limit (`ulimit -n`); a failed accept is logged and retried rather than stopping the server.
+In another terminal, with <code>redis-cli</code> installed:
 
-## Try the commands
-
-With the server running, use a RESP2 client such as `redis-cli`:
-
-```sh
+~~~sh
 redis-cli PING
 redis-cli COST.CLASS.SET sql:heavy 2500
 redis-cli SET report payload CLASS sql:heavy EX 60
@@ -117,30 +71,38 @@ redis-cli GET report
 redis-cli COST.STATS
 redis-cli COST.STATS TOPKEYS 5
 curl http://127.0.0.1:9090/metrics
-```
+~~~
 
-For a missing key, run `redis-cli --raw CACHE.LEASE.ACQUIRE missing-key`. A `LEASE` reply contains the fencing token and timeout in milliseconds. Commit with **the token returned by your own acquisition**:
+To try a lease, run <code>redis-cli --raw CACHE.LEASE.ACQUIRE missing-key</code>. If it returns LEASE, use the **token from that reply**:
 
-```sh
+~~~sh
 redis-cli CACHE.LEASE.COMMIT missing-key TOKEN_FROM_ACQUIRE result COST_MICROUSD 800
-```
+~~~
 
-Replace `TOKEN_FROM_ACQUIRE` with that integer before running the command. A competing acquisition returns `WAIT` with a retry interval. Invalid, expired, or invalidated tokens cannot commit. See the [protocol reference](docs/PROTOCOL.md) for exact syntax and replies; EIA does not implement the full Redis command set.
+A competing acquire returns WAIT. See the [step-by-step walkthrough](docs/QUICKSTART.md), [protocol syntax](docs/PROTOCOL.md), and <code>target/release/eia --help</code>. EIA implements a RESP2 subset, not full Redis.
 
-## Further reading
+## Engineering boundaries
 
-[Architecture](docs/ARCHITECTURE.md) · [Cost model](docs/COST_MODEL.md) · [Benchmarks](docs/BENCHMARKS.md) · [Design decisions](docs/DESIGN_DECISIONS.md) · [Contributing](CONTRIBUTING.md) · [Specification](SPEC.md)
+- Cost accounting uses integer micro-USD; decimal USD and ratios are presentation only.
+- <code>ENTRY_OVERHEAD = 64</code> is added once to logical entry size, not a measure of allocator RSS.
+- Policy eviction and tie-breaking are deterministic; named cost classes use write-time snapshots.
+- One <code>Arc&lt;std::sync::Mutex&lt;ServerState&lt;_&gt;&gt;&gt;</code> protects state; no guard crosses an <code>.await</code>.
+- Eviction savings and stampede estimates remain separate. <code>SPEC.md</code> is the preserved original v1 record.
 
-## Prior art
+## Contributing and status
 
-- **GDSF** is the established cost, size, and frequency-aware eviction family; EIA implements a fixed-point version.
-- [Go singleflight](https://pkg.go.dev/golang.org/x/sync/singleflight) suppresses duplicate calls, while [Facebook Memcache leases](https://www.usenix.org/system/files/conference/nsdi13/nsdi13-final170_update.pdf) address stampedes and stale writes with lease tokens.
-- [Google Research's linear elastic caching for Spanner](https://research.google/blog/optimizing-cloud-economics-with-linear-elastic-caching/) evaluates against GDSF as a baseline while optimizing cache economics.
-- [Redis LangCache](https://redis.io/docs/latest/operate/rc/langcache/) is managed semantic caching aimed in part at LLM API expenditure; EIA is an exact-key cache.
-- [LeCaR (HotStorage '18)](https://www.usenix.org/system/files/conference/hotstorage18/hotstorage18-paper-vietri.pdf) adapts between LRU and LFU using regret and history tracking.
+Start with [CONTRIBUTING.md](CONTRIBUTING.md), then browse [good first issues](https://github.com/shayen71421/eia/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) or [help-wanted tasks](https://github.com/shayen71421/eia/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22). Before a PR, run:
 
-## Known limitations
+~~~sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+~~~
 
-EIA implements a RESP2 command subset, so it is not a drop-in full Redis replacement. It has no authentication or TLS yet. Costs generally require manual assignment; `AUTO_COST` records observed fill latency and converts it to micro-USD only when `--ms-to-microusd` is supplied, so the result is a latency proxy rather than a provider bill. The in-memory v1 design uses one Mutex for state. Its `ENTRY_OVERHEAD` estimate represents logical accounting, not allocator RSS.
+For server/CLI changes, also run <code>cargo build --release</code>. The [roadmap](docs/ROADMAP.md) distinguishes current work from proposals.
 
-The project was renamed from EZÃ/eza to EIA/eia because `eza` already names a widely used `ls` replacement. [SPEC.md](SPEC.md) is retained unchanged as the original v1 specification artifact.
+## Limitations and further reading
+
+EIA has no built-in authentication, TLS, persistence, or replication. It has one in-memory state mutex, approximate logical memory accounting, and a deliberately limited RESP2 command set. Manual cost assignment can be cumbersome; observed fill latency converted via <code>--ms-to-microusd</code> is only a proxy for spend. See [Architecture](docs/ARCHITECTURE.md), [Cost model](docs/COST_MODEL.md), [Protocol](docs/PROTOCOL.md), [Benchmarks](docs/BENCHMARKS.md), [Design decisions](docs/DESIGN_DECISIONS.md), [Changelog](CHANGELOG.md), [Security](SECURITY.md), and [Code of conduct](CODE_OF_CONDUCT.md).
+
+The project was renamed from EZÃ/eza because <code>eza</code> already names an <code>ls</code> replacement. [SPEC.md](SPEC.md) remains unchanged as the original v1 specification.
